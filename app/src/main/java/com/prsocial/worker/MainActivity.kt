@@ -85,6 +85,7 @@ class MainActivity : AppCompatActivity() {
     private var pollCooldownUntilMs = 0L
     private var nextOrderReadyAtMs = 0L
     private var activeOrder: WorkerOrder? = null
+    private var lastInjectedOrderId: String? = null
     private var timeoutRunnable: Runnable? = null
     private var delayedOrderRunnable: Runnable? = null
 
@@ -431,15 +432,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun parseSkippedCooldowns(rawMessage: String) {
         val matches = Regex("""account=([A-Za-z0-9._-]+):retry_after=([0-9]+)""").findAll(rawMessage)
-        var foundAny = false
+        var foundSignificant = false
         for (m in matches) {
             val acc = m.groupValues[1]
             val sec = m.groupValues[2].toLongOrNull() ?: continue
             setAccountCooldown(acc, sec)
-            log("COOLDOWN: @$acc paused for ${sec}s")
-            foundAny = true
+            if (sec >= 15L) {
+                log("COOLDOWN: @$acc paused for ${sec}s")
+                foundSignificant = true
+            }
         }
-        if (foundAny) {
+        if (foundSignificant) {
             rotateToNextAvailableIgAccount()
         }
     }
@@ -741,6 +744,7 @@ class MainActivity : AppCompatActivity() {
         orderQueue.clear()
         queuedOrSeenIds.clear()
         activeOrder = null
+        lastInjectedOrderId = null
         isBusy = false
         log("STOPPED")
     }
@@ -789,8 +793,10 @@ class MainActivity : AppCompatActivity() {
                 if (waitMs != null) {
                     val cappedWaitMs = waitMs.coerceAtMost(MAX_POLL_COOLDOWN_MS)
                     pollCooldownUntilMs = System.currentTimeMillis() + cappedWaitMs
-                    log("POLL ERR: $errorMsg")
-                    log("FLOOD: Pausing /getOrders for ${cappedWaitMs / 1000L}s")
+                    if (cappedWaitMs >= 15_000L) {
+                        log("POLL ERR: $errorMsg")
+                        log("FLOOD: Pausing /getOrders for ${cappedWaitMs / 1000L}s")
+                    }
                 } else if (errorMsg.isNotBlank() && added == 0) {
                     log("POLL ERR: $errorMsg")
                 }
@@ -805,6 +811,7 @@ class MainActivity : AppCompatActivity() {
     private fun runOrder(order: WorkerOrder) {
         isBusy = true
         activeOrder = order
+        lastInjectedOrderId = null
         timeoutRunnable?.let { handler.removeCallbacks(it) }
         log("ORDER [${order.id}] (${order.action.apiValue}) -> ${order.targetUrl}")
         webView.loadUrl(order.targetUrl)
@@ -828,12 +835,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun injectScript(order: WorkerOrder) {
+        if (lastInjectedOrderId == order.id) return
         val code = try {
             assets.open("ig_action_worker.js").bufferedReader().use { it.readText() }
         } catch (_: Exception) {
             log("ERR: ig_action_worker.js missing in assets/")
             return
         }
+        lastInjectedOrderId = order.id
         val cfgJson = JSONObject().apply {
             put("orderId", order.id)
             put("igUsername", order.igUsername)
@@ -898,6 +907,7 @@ class MainActivity : AppCompatActivity() {
                         log("SYNC FAIL (queued): ${err.message}")
                     }
                 activeOrder = null
+                lastInjectedOrderId = null
                 isBusy = false
                 CookieManager.getInstance().flush()
                 if (isRunning) {
