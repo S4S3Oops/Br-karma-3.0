@@ -79,7 +79,7 @@ class MainActivity : AppCompatActivity() {
                 val payload = OrderCompletionPayload(
                     orderId = json.optString("order_id", order?.id ?: ""),
                     igUsername = json.optString("ig_username", order?.igUsername ?: ""),
-                    action = json.optString("action", order?.action?.apiValue ?: "follow"),
+                    action = json.optString("action", order?.action?.apiValue ?: "auto"),
                     targetUrl = json.optString("target_url", order?.targetUrl ?: ""),
                     finalUrl = json.optString("final_url", webView.url ?: ""),
                     status = json.optString("status", "failed"),
@@ -128,12 +128,7 @@ class MainActivity : AppCompatActivity() {
 
         savedApiSpinner = Spinner(this).apply {
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(
-                    parent: AdapterView<*>?,
-                    view: View?,
-                    position: Int,
-                    id: Long
-                ) {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                     val item = savedApis.getOrNull(position) ?: return
                     apiStore.setSelectedIndex(position)
                     applySavedApi(item)
@@ -195,6 +190,8 @@ class MainActivity : AppCompatActivity() {
         val logsBtn = Button(this).apply { text = "LOGS"; setOnClickListener { showLogsDialog() } }
         val igLoginBtn = Button(this).apply {
             text = "IG LOGIN"
+            maxLines = 1
+            textSize = 11f
             setOnClickListener {
                 log("IG: Opening instagram.com for login...")
                 webView.loadUrl("https://www.instagram.com/")
@@ -446,6 +443,7 @@ class MainActivity : AppCompatActivity() {
     private fun pollAndRunOrder() {
         val cfg = readConfig()
         executor.execute {
+            flushPendingReports(cfg)
             val res = WorkerApiClient(cfg).fetchNextOrder()
             handler.post {
                 res.onSuccess { order ->
@@ -493,7 +491,7 @@ class MainActivity : AppCompatActivity() {
             put("igUsername", order.igUsername)
             put("targetUrl", order.targetUrl)
             put("action", order.action.apiValue)
-            put("upperMaxY", 620)
+            put("upperMaxY", 640)
             put("waitMs", 24000)
             put("confirmMs", 10000)
         }.toString()
@@ -503,13 +501,53 @@ class MainActivity : AppCompatActivity() {
         log("JS: Injected worker for order [${order.id}]")
     }
 
+    private fun queuePendingReport(payload: OrderCompletionPayload) {
+        if (payload.status != "completed") return
+        val arr = JSONArray(prefs.getString("pending_reports", "[]"))
+        arr.put(
+            JSONObject().apply {
+                put("order_id", payload.orderId)
+                put("account", payload.igUsername.ifBlank { readConfig().activeIgUsername })
+            }
+        )
+        prefs.edit().putString("pending_reports", arr.toString()).apply()
+    }
+
+    private fun flushPendingReports(cfg: WorkerConfig) {
+        val raw = prefs.getString("pending_reports", "[]") ?: "[]"
+        val arr = JSONArray(raw)
+        if (arr.length() == 0) return
+        val client = WorkerApiClient(cfg)
+        val remaining = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val payload = OrderCompletionPayload(
+                orderId = item.optString("order_id"),
+                igUsername = item.optString("account"),
+                action = "follow",
+                targetUrl = "",
+                finalUrl = "",
+                status = "completed",
+                reason = "retry_queue",
+                completedAt = System.currentTimeMillis()
+            )
+            if (client.completeOrder(payload).isFailure) {
+                remaining.put(item)
+            }
+        }
+        prefs.edit().putString("pending_reports", remaining.toString()).apply()
+    }
+
     private fun postCompletion(payload: OrderCompletionPayload) {
         val cfg = readConfig()
         executor.execute {
             val res = WorkerApiClient(cfg).completeOrder(payload)
             handler.post {
                 res.onSuccess { log("SYNCED [${payload.orderId}]") }
-                    .onFailure { err -> log("SYNC FAIL: ${err.message}") }
+                    .onFailure { err ->
+                        queuePendingReport(payload)
+                        log("SYNC FAIL (queued): ${err.message}")
+                    }
                 activeOrder = null
                 isBusy = false
                 CookieManager.getInstance().flush()
