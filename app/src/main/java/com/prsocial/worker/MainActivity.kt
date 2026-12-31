@@ -10,7 +10,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.Rational
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -44,6 +46,8 @@ class MainActivity : AppCompatActivity() {
     private var logDialogText: EditText? = null
 
     private lateinit var controlsPanel: LinearLayout
+    private lateinit var detailFormPanel: LinearLayout
+    private lateinit var togglePanelBtn: Button
     private lateinit var logScroll: ScrollView
     private lateinit var apiLabelBox: EditText
     private lateinit var apiUrlBox: EditText
@@ -58,14 +62,19 @@ class MainActivity : AppCompatActivity() {
     private var savedApis: List<SavedApiProfile> = emptyList()
     private var isRunning = false
     private var isBusy = false
+    private var isControlsExpanded = true
+    private var pollCooldownUntilMs = 0L
     private var activeOrder: WorkerOrder? = null
     private var timeoutRunnable: Runnable? = null
 
     private val pollLoop = object : Runnable {
         override fun run() {
             if (!isRunning) return
-            if (!isBusy) pollAndRunOrder()
-            handler.postDelayed(this, 4000L)
+            val now = System.currentTimeMillis()
+            if (!isBusy && now >= pollCooldownUntilMs) {
+                pollAndRunOrder()
+            }
+            handler.postDelayed(this, 6000L)
         }
     }
 
@@ -92,6 +101,51 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun darkSpinnerAdapter(items: List<String>): ArrayAdapter<String> {
+        return object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getView(position, convertView, parent) as TextView
+                v.setTextColor(Color.WHITE)
+                v.setBackgroundColor(Color.parseColor("#131C2A"))
+                v.setPadding(16, 14, 16, 14)
+                v.maxLines = 1
+                v.ellipsize = TextUtils.TruncateAt.END
+                return v
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getDropDownView(position, convertView, parent) as TextView
+                v.setTextColor(Color.WHITE)
+                v.setBackgroundColor(Color.parseColor("#1B2638"))
+                v.setPadding(20, 18, 20, 18)
+                return v
+            }
+        }.also {
+            it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+    }
+
+    private fun styleInput(box: EditText, hintText: String, singleLine: Boolean = true) {
+        box.hint = hintText
+        box.setSingleLine(singleLine)
+        box.setTextColor(Color.WHITE)
+        box.setHintTextColor(Color.parseColor("#8A99B0"))
+        box.setBackgroundColor(Color.parseColor("#131C2A"))
+        box.setPadding(16, 12, 16, 12)
+        box.textSize = 13f
+    }
+
+    private fun styleButton(btn: Button, label: String, bgHex: String, weight: Float = 1f) {
+        btn.text = label
+        btn.maxLines = 1
+        btn.textSize = 11f
+        btn.setTextColor(Color.WHITE)
+        btn.setBackgroundColor(Color.parseColor(bgHex))
+        btn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight).apply {
+            setMargins(4, 4, 4, 4)
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,34 +153,33 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0B1018"))
-            setPadding(12, 12, 12, 12)
+            setPadding(10, 10, 10, 10)
         }
 
         controlsPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        detailFormPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        apiLabelBox = EditText(this).apply {
-            hint = "API Label (e.g. PR Social Main)"
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
+        apiLabelBox = EditText(this).also { styleInput(it, "API Label (e.g. sharaf khan)") }
+        apiUrlBox = EditText(this).also {
+            styleInput(it, "API Base URL (e.g. https://api.pr.social/api/v1)")
+            it.setText(prefs.getString("api_url", ""))
         }
-        apiUrlBox = EditText(this).apply {
-            hint = "API Base URL (e.g. https://api.pr.social/api/v1)"
-            setText(prefs.getString("api_url", ""))
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-        }
-        apiKeyBox = EditText(this).apply {
-            hint = "API Key / Bearer Token"
-            setText(prefs.getString("api_key", ""))
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
+        apiKeyBox = EditText(this).also {
+            styleInput(it, "API Key / Token", singleLine = false)
+            it.maxLines = 2
+            it.setText(prefs.getString("api_key", ""))
         }
 
-        controlsPanel.addView(apiLabelBox)
-        controlsPanel.addView(apiUrlBox)
-        controlsPanel.addView(apiKeyBox)
+        detailFormPanel.addView(apiLabelBox)
+        detailFormPanel.addView(apiUrlBox)
+        detailFormPanel.addView(apiKeyBox)
 
         savedApiSpinner = Spinner(this).apply {
+            setBackgroundColor(Color.parseColor("#131C2A"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 6, 0, 6) }
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                     val item = savedApis.getOrNull(position) ?: return
@@ -137,81 +190,98 @@ class MainActivity : AppCompatActivity() {
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
         }
-        controlsPanel.addView(savedApiSpinner)
+        detailFormPanel.addView(savedApiSpinner)
 
         val apiRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val saveVerifyBtn = Button(this).apply {
-            text = "Save & Verify"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f)
-            setOnClickListener {
+        val saveVerifyBtn = Button(this).also {
+            styleButton(it, "SAVE & VERIFY", "#1D4ED8", 1.5f)
+            it.setOnClickListener {
                 saveCurrentApi()
                 saveAndVerifyApi()
             }
         }
-        val deleteApiBtn = Button(this).apply {
-            text = "Del API"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f)
-            setOnClickListener { deleteSelectedApi() }
+        val deleteApiBtn = Button(this).also {
+            styleButton(it, "DEL API", "#7F1D1D", 0.8f)
+            it.setOnClickListener { deleteSelectedApi() }
         }
         apiRow.addView(saveVerifyBtn)
         apiRow.addView(deleteApiBtn)
-        controlsPanel.addView(apiRow)
+        detailFormPanel.addView(apiRow)
 
         val igRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        igUsernameBox = EditText(this).apply {
-            hint = "IG Username"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
+        igUsernameBox = EditText(this).also {
+            styleInput(it, "IG Username")
+            it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(0, 4, 6, 4)
+            }
         }
-        val addIgBtn = Button(this).apply { text = "Add IG"; setOnClickListener { addIgUsername() } }
+        val addIgBtn = Button(this).also {
+            styleButton(it, "ADD IG", "#334155", 0.45f)
+            it.setOnClickListener { addIgUsername() }
+        }
         igRow.addView(igUsernameBox)
         igRow.addView(addIgBtn)
-        controlsPanel.addView(igRow)
+        detailFormPanel.addView(igRow)
 
-        igAccountSpinner = Spinner(this)
-        controlsPanel.addView(igAccountSpinner)
-        reloadIgSpinner()
-
+        val spinRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        igAccountSpinner = Spinner(this).apply {
+            setBackgroundColor(Color.parseColor("#131C2A"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(0, 4, 6, 4)
+            }
+        }
         actionSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                OrderAction.entries.map { it.name }
-            )
+            setBackgroundColor(Color.parseColor("#131C2A"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f).apply {
+                setMargins(0, 4, 0, 4)
+            }
+            adapter = darkSpinnerAdapter(OrderAction.entries.map { it.name })
             setSelection(prefs.getInt("action_idx", 0).coerceIn(0, OrderAction.entries.lastIndex))
         }
-        controlsPanel.addView(actionSpinner)
+        spinRow.addView(igAccountSpinner)
+        spinRow.addView(actionSpinner)
+        detailFormPanel.addView(spinRow)
+        reloadIgSpinner()
 
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val startBtn = Button(this).apply { text = "START"; setOnClickListener { startWorker() } }
-        val stopBtn = Button(this).apply { text = "STOP"; setOnClickListener { stopWorker() } }
-        val pipBtn = Button(this).apply { text = "PIP"; setOnClickListener { enterPipMode() } }
-        val logsBtn = Button(this).apply { text = "LOGS"; setOnClickListener { showLogsDialog() } }
-        val igLoginBtn = Button(this).apply {
-            text = "IG LOGIN"
-            maxLines = 1
-            textSize = 11f
-            setOnClickListener {
+        controlsPanel.addView(detailFormPanel)
+
+        val btnRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val startBtn = Button(this).also { styleButton(it, "START", "#15803D", 1f); it.setOnClickListener { startWorker() } }
+        val stopBtn = Button(this).also { styleButton(it, "STOP", "#B91C1C", 1f); it.setOnClickListener { stopWorker() } }
+        val pipBtn = Button(this).also { styleButton(it, "PIP", "#334155", 0.8f); it.setOnClickListener { enterPipMode() } }
+        val logsBtn = Button(this).also { styleButton(it, "LOGS", "#334155", 0.8f); it.setOnClickListener { showLogsDialog() } }
+        btnRow1.addView(startBtn)
+        btnRow1.addView(stopBtn)
+        btnRow1.addView(pipBtn)
+        btnRow1.addView(logsBtn)
+        controlsPanel.addView(btnRow1)
+
+        val btnRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val igLoginBtn = Button(this).also {
+            styleButton(it, "IG LOGIN", "#7C3AED", 1.2f)
+            it.setOnClickListener {
                 log("IG: Opening instagram.com for login...")
                 webView.loadUrl("https://www.instagram.com/")
             }
         }
-        btnRow.addView(startBtn)
-        btnRow.addView(stopBtn)
-        btnRow.addView(pipBtn)
-        btnRow.addView(logsBtn)
-        btnRow.addView(igLoginBtn)
-        controlsPanel.addView(btnRow)
+        togglePanelBtn = Button(this).also {
+            styleButton(it, "HIDE FORM", "#1E293B", 1f)
+            it.setOnClickListener { toggleControlsForm() }
+        }
+        btnRow2.addView(igLoginBtn)
+        btnRow2.addView(togglePanelBtn)
+        controlsPanel.addView(btnRow2)
 
         logView = TextView(this).apply {
             setBackgroundColor(Color.parseColor("#05080D"))
             setTextColor(Color.parseColor("#4ADE80"))
             textSize = 11f
-            setPadding(10, 10, 10, 10)
+            setPadding(10, 8, 10, 8)
         }
         logScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 170)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 115).apply {
+                setMargins(0, 6, 0, 6)
+            }
             addView(logView)
         }
         controlsPanel.addView(logScroll)
@@ -243,7 +313,13 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
         reloadSavedApis(selectSaved = true)
         updatePipParams()
-        log("INIT: PiP-enabled worker ready. Tap 'IG LOGIN' to sign in to Instagram.")
+        log("INIT: Ready. Tap 'IG LOGIN' to sign in, then 'HIDE FORM' for bigger WebView.")
+    }
+
+    private fun toggleControlsForm() {
+        isControlsExpanded = !isControlsExpanded
+        detailFormPanel.visibility = if (isControlsExpanded) View.VISIBLE else View.GONE
+        togglePanelBtn.text = if (isControlsExpanded) "HIDE FORM" else "SHOW FORM"
     }
 
     private fun showLogsDialog() {
@@ -289,11 +365,7 @@ class MainActivity : AppCompatActivity() {
     private fun reloadSavedApis(selectSaved: Boolean) {
         savedApis = apiStore.loadAll()
         val labels = savedApis.map { "${it.label} (${it.apiUrl.removePrefix("https://")})" }
-        savedApiSpinner.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            labels
-        )
+        savedApiSpinner.adapter = darkSpinnerAdapter(labels)
         val idx = apiStore.getSelectedIndex(savedApis.size)
         if (idx >= 0) {
             savedApiSpinner.setSelection(idx, false)
@@ -416,7 +488,7 @@ class MainActivity : AppCompatActivity() {
         val arr = JSONArray(prefs.getString("ig_users", "[]"))
         val list = mutableListOf<String>()
         for (i in 0 until arr.length()) list.add(arr.optString(i))
-        igAccountSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, list)
+        igAccountSpinner.adapter = darkSpinnerAdapter(list)
     }
 
     private fun startWorker() {
@@ -426,6 +498,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         isRunning = true
+        pollCooldownUntilMs = 0L
         updatePipParams()
         log("STARTED | mode=${cfg.actionMode.name} | ig=${cfg.activeIgUsername}")
         handler.removeCallbacks(pollLoop)
@@ -449,7 +522,14 @@ class MainActivity : AppCompatActivity() {
                 res.onSuccess { order ->
                     if (order != null && !isBusy) runOrder(order)
                 }.onFailure { err ->
-                    log("POLL ERR: ${err.message}")
+                    val msg = err.message.orEmpty()
+                    log("POLL ERR: $msg")
+                    val retrySec = Regex("retry_after=([0-9]+)").find(msg)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                    if (msg.contains("flood", ignoreCase = true) || retrySec != null) {
+                        val waitMs = ((retrySec ?: 30L) + 2L) * 1000L
+                        pollCooldownUntilMs = System.currentTimeMillis() + waitMs
+                        log("FLOOD: Pausing /getOrders for ${waitMs / 1000L}s")
+                    }
                 }
             }
         }
