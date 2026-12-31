@@ -1,5 +1,6 @@
 package com.prsocial.worker
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -11,100 +12,101 @@ import java.net.URLEncoder
 class WorkerApiClient(private val config: WorkerConfig) {
 
     private fun baseUrl(): String = config.apiUrl.trim().trimEnd('/')
+    private fun encToken(): String = URLEncoder.encode(config.apiKey.trim(), "UTF-8")
+
+    private fun serviceIdForMode(): Int = when (config.actionMode) {
+        OrderAction.LIKE -> 2
+        OrderAction.AUTO, OrderAction.FOLLOW, OrderAction.FOLLOW_AND_LIKE -> 1
+    }
 
     fun verifyApi(): Result<String> = runCatching {
         val body = JSONObject().apply {
-            put("api_key", config.apiKey)
-            put("ig_username", config.activeIgUsername)
-            put("action", config.actionMode.apiValue)
+            put("service_id", serviceIdForMode())
+            put("count", 1)
         }.toString()
-
-        val candidates = listOf(
-            "POST" to "/worker/auth",
-            "GET" to "/worker/auth",
-            "GET" to "/auth",
-            "GET" to "/me",
-            "GET" to "/status",
-            "GET" to "/tasks/next",
-            "GET" to "/worker/orders/next"
-        )
-
-        val errors = mutableListOf<String>()
-        for ((method, path) in candidates) {
-            val fullUrl = baseUrl() + path
-            try {
-                val raw = request(method, path, if (method == "POST") body else null)
-                return@runCatching "$method $fullUrl -> $raw"
-            } catch (e: Exception) {
-                val msg = e.message ?: "err"
-                errors.add("$method $fullUrl: $msg")
-                if (!msg.startsWith("HTTP 404")) {
-                    return@runCatching "Route found ($method $fullUrl) but $msg"
-                }
-            }
-        }
-        error(errors.joinToString(" | "))
+        val raw = request("POST", "/getOrders?api_token=${encToken()}", body)
+        "POST /getOrders -> $raw"
     }
 
     fun fetchNextOrder(): Result<WorkerOrder?> = runCatching {
-        val encAction = URLEncoder.encode(config.actionMode.apiValue, "UTF-8")
-        val encUser = URLEncoder.encode(config.activeIgUsername, "UTF-8")
-        val paths = listOf(
-            "/worker/orders/next?action=$encAction&ig_username=$encUser",
-            "/tasks/next?action=$encAction&ig_username=$encUser"
-        )
-        var raw: String? = null
-        for (p in paths) {
-            try {
-                raw = request("GET", p, null)
-                break
-            } catch (_: Exception) {
-            }
+        val body = JSONObject().apply {
+            put("service_id", serviceIdForMode())
+            put("count", 20)
+        }.toString()
+        val raw = request("POST", "/getOrders?api_token=${encToken()}", body)
+        val root = JSONObject(raw)
+        if (root.has("error")) {
+            error("API error: ${root.opt("error")} (retry_after=${root.optInt("retry_after", 60)})")
         }
-        val bodyText = raw ?: return@runCatching null
 
-        val root = JSONObject(bodyText)
-        val obj = root.optJSONObject("order") ?: root.optJSONObject("task") ?: return@runCatching null
-        val id = obj.optString("id", "")
-        val url = obj.optString("url", obj.optString("target_url", ""))
-        if (id.isBlank() || url.isBlank()) return@runCatching null
+        val orders = root.optJSONArray("orders") ?: return@runCatching null
+        val fallbackAcc = config.activeIgUsername.ifBlank { "sharaf_khan_xi" }
 
-        WorkerOrder(
-            id = id,
-            targetUrl = url,
-            action = OrderAction.fromApi(obj.optString("action", config.actionMode.apiValue)),
-            igUsername = obj.optString("ig_username", config.activeIgUsername)
-        )
+        for (i in 0 until orders.length()) {
+            val obj = orders.optJSONObject(i) ?: continue
+            val oid = obj.optString("order_id", obj.optString("id", ""))
+            val url = obj.optString("url", obj.optString("target_url", ""))
+            val acc = obj.optString("account", fallbackAcc)
+            if (oid.isBlank() || url.isBlank()) continue
+
+            val isPostUrl = url.contains("/p/") || url.contains("/reel/") || url.contains("/reels/") || url.contains("/tv/")
+            if (config.actionMode == OrderAction.LIKE && !isPostUrl) {
+                runCatching { ignoreOrder(oid, acc) }
+                continue
+            }
+
+            val effectiveAction = when (config.actionMode) {
+                OrderAction.AUTO -> if (isPostUrl) OrderAction.LIKE else OrderAction.FOLLOW
+                else -> config.actionMode
+            }
+
+            return@runCatching WorkerOrder(
+                id = oid,
+                targetUrl = url,
+                action = effectiveAction,
+                igUsername = acc
+            )
+        }
+        null
     }
 
     fun completeOrder(payload: OrderCompletionPayload): Result<String> = runCatching {
-        val body = JSONObject().apply {
-            put("order_id", payload.orderId)
-            put("ig_username", payload.igUsername)
-            put("action", payload.action)
-            put("target_url", payload.targetUrl)
-            put("final_url", payload.finalUrl)
-            put("status", payload.status)
-            put("reason", payload.reason)
-            put("completed_at", payload.completedAt)
-        }.toString()
-
-        try {
-            request("POST", "/worker/orders/complete", body)
-        } catch (_: Exception) {
-            request("POST", "/tasks/complete", body)
+        val acc = payload.igUsername.ifBlank { config.activeIgUsername.ifBlank { "sharaf_khan_xi" } }
+        when (payload.status.lowercase()) {
+            "completed" -> {
+                val item = JSONObject().apply {
+                    put("order_id", payload.orderId)
+                    put("account", acc)
+                }
+                val body = JSONObject().apply {
+                    put("reports", JSONArray().put(item))
+                }.toString()
+                request("POST", "/report?api_token=${encToken()}", body)
+            }
+            "skipped" -> ignoreOrder(payload.orderId, acc)
+            else -> "skipped_report (status=${payload.status})"
         }
     }
 
-    private fun request(method: String, path: String, jsonBody: String?): String {
-        val conn = (URL(baseUrl() + path).openConnection() as HttpURLConnection).apply {
+    fun ignoreOrder(orderId: String, accountIdentity: String): String {
+        val encOid = URLEncoder.encode(orderId, "UTF-8")
+        val encAcc = URLEncoder.encode(accountIdentity, "UTF-8")
+        return request("GET", "/ignore?api_token=${encToken()}&order_id=$encOid&account_identity=$encAcc", null)
+    }
+
+    fun cancelOrder(orderId: String, accountIdentity: String): String {
+        val encOid = URLEncoder.encode(orderId, "UTF-8")
+        val encAcc = URLEncoder.encode(accountIdentity, "UTF-8")
+        return request("GET", "/cancel?api_token=${encToken()}&order_id=$encOid&account_identity=$encAcc", null)
+    }
+
+    private fun request(method: String, pathAndQuery: String, jsonBody: String?): String {
+        val conn = (URL(baseUrl() + pathAndQuery).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 15000
             readTimeout = 20000
             doInput = true
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("Authorization", "Bearer ${config.apiKey}")
-            setRequestProperty("X-API-Key", config.apiKey)
             if (jsonBody != null) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
