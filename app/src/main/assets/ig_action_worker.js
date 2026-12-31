@@ -1,6 +1,23 @@
 (function () {
   "use strict";
 
+  const cfg = window.__PR_ORDER_CFG__ || {
+    orderId: "",
+    igUsername: "",
+    targetUrl: "",
+    action: "auto",
+    upperMaxY: 640,
+    waitMs: 24000,
+    confirmMs: 10000
+  };
+
+  const orderKey = String(cfg.orderId || cfg.targetUrl || "__default__");
+  if (window.__prActiveOrderKey === orderKey && window.__prOrderStarted) return;
+  window.__prActiveOrderKey = orderKey;
+  window.__prOrderStarted = true;
+
+  let resultSent = false;
+
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const LIKE_WORDS = [
@@ -27,37 +44,25 @@
     "フォロー中", "リクエスト済み", "已关注", "متابَع", "takip ediliyor"
   ];
 
-  let activeCfg = window.__PR_ORDER_CFG__ || {
-    orderId: "",
-    igUsername: "",
-    targetUrl: "",
-    action: "auto",
-    upperMaxY: 640,
-    waitMs: 24000,
-    confirmMs: 10000
-  };
-
   function sendResult(status, reason, extra = {}) {
-    const payloadObj = {
-      order_id: activeCfg.orderId,
-      ig_username: activeCfg.igUsername,
-      action: activeCfg.action,
-      target_url: activeCfg.targetUrl,
+    if (resultSent) return;
+    resultSent = true;
+    window.__prOrderStarted = false;
+
+    const payload = JSON.stringify({
+      order_id: cfg.orderId,
+      ig_username: cfg.igUsername,
+      action: cfg.action,
+      target_url: cfg.targetUrl,
       final_url: location.href,
       status,
       reason,
       completed_at: Date.now(),
       ...extra
-    };
-    const payload = JSON.stringify(payloadObj);
+    });
     try {
       if (window.AndroidBridge && typeof window.AndroidBridge.onOrderCompleted === "function") {
         window.AndroidBridge.onOrderCompleted(payload);
-      }
-    } catch (_) {}
-    try {
-      if (window.WorkerBridge && typeof window.WorkerBridge.onOrderDone === "function") {
-        window.WorkerBridge.onOrderDone(String(activeCfg.orderId || ""), String(status), String(reason));
       }
     } catch (_) {}
   }
@@ -98,12 +103,11 @@
   }
 
   function findFollowBtn() {
-    const maxY = Number(activeCfg.upperMaxY || 640);
     const list = Array.from(document.querySelectorAll("button,[role='button']"))
       .filter((el) => {
         if (!isVisible(el)) return false;
         const r = el.getBoundingClientRect();
-        return r.top >= 0 && r.top <= maxY;
+        return r.top >= 0 && r.top <= cfg.upperMaxY;
       })
       .sort((a, b) => (a.tagName === "BUTTON" ? -1 : 1) - (b.tagName === "BUTTON" ? -1 : 1));
 
@@ -119,11 +123,10 @@
   }
 
   function isFollowConfirmed() {
-    const maxY = Number(activeCfg.upperMaxY || 640);
     return Array.from(document.querySelectorAll("button,[role='button']")).some((el) => {
       if (!isVisible(el)) return false;
       const r = el.getBoundingClientRect();
-      if (r.top < 0 || r.top > maxY) return false;
+      if (r.top < 0 || r.top > cfg.upperMaxY) return false;
       const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
       const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
       return matchesAny(txt, FOLLOWING_WORDS) || matchesAny(aria, FOLLOWING_WORDS);
@@ -137,9 +140,9 @@
   }
 
   function detectMode() {
-    const m = String(activeCfg.action || "auto").toLowerCase();
+    const m = (cfg.action || "auto").toLowerCase();
     if (m === "follow" || m === "like" || m === "follow_and_like") return m;
-    if (/instagram\.com\/(p|reel|reels|tv)\//i.test(location.href) || /\/(p|reel|reels|tv)\//i.test(activeCfg.targetUrl || "")) {
+    if (/instagram\.com\/(p|reel|reels|tv)\//i.test(location.href) || /\/(p|reel|reels|tv)\//i.test(cfg.targetUrl || "")) {
       return "like";
     }
     return "follow";
@@ -183,11 +186,9 @@
     if (/instagram\.com\/(p|reel|reels|tv)\//i.test(location.href)) {
       return { ok: false, status: "skipped", reason: "post_url_not_profile" };
     }
-    const waitMs = Number(activeCfg.waitMs || 24000);
-    const confirmMs = Number(activeCfg.confirmMs || 10000);
     const t0 = Date.now();
     let clicked = false;
-    while (Date.now() - t0 < waitMs) {
+    while (Date.now() - t0 < cfg.waitMs) {
       if (hasUnavailableError()) return { ok: false, status: "skipped", reason: "page_unavailable" };
       if (isFollowConfirmed()) return { ok: true, status: "completed", reason: "following_confirmed" };
       if (hasLoginWall()) return { ok: false, status: "failed", reason: "login_wall" };
@@ -196,7 +197,7 @@
         realClick(btn);
         clicked = true;
         const c0 = Date.now();
-        while (Date.now() - c0 < confirmMs) {
+        while (Date.now() - c0 < cfg.confirmMs) {
           if (isFollowConfirmed()) return { ok: true, status: "completed", reason: "clicked_and_confirmed" };
           await sleep(600);
         }
@@ -207,10 +208,8 @@
   }
 
   async function doLike() {
-    const waitMs = Number(activeCfg.waitMs || 24000);
     const t0 = Date.now();
-    let scrolled = false;
-    while (Date.now() - t0 < waitMs) {
+    while (Date.now() - t0 < cfg.waitMs) {
       if (hasUnavailableError()) return { ok: false, status: "skipped", reason: "page_unavailable" };
       const found = findLikeBtn();
       if (found.alreadyLiked) return { ok: true, status: "completed", reason: "already_liked" };
@@ -218,9 +217,6 @@
         realClick(found.el);
         await sleep(1400);
         if (findLikeBtn().alreadyLiked) return { ok: true, status: "completed", reason: "like_confirmed" };
-      } else if (!scrolled && Date.now() - t0 > 3500) {
-        scrolled = true;
-        try { window.scrollBy({ top: Math.round(window.innerHeight * 0.75), behavior: "smooth" }); } catch (_) {}
       }
       await sleep(800);
     }
@@ -228,53 +224,32 @@
   }
 
   async function run() {
-    const orderId = String(activeCfg.orderId || "");
-    if (window.__prOrderRunning && window.__prActiveOrderId === orderId) return;
-    window.__prActiveOrderId = orderId;
-    window.__prOrderRunning = true;
-
-    try {
-      await sleep(900);
-      if (hasUnavailableError()) {
-        sendResult("skipped", "page_unavailable");
-        return;
-      }
-
-      const mode = detectMode();
-      if (mode === "like") {
-        const r = await doLike();
-        sendResult(r.status, r.reason);
-        return;
-      }
-      if (mode === "follow_and_like") {
-        const f = await doFollow();
-        if (!f.ok) return sendResult(f.status, f.reason);
-        const l = await doLike();
-        return sendResult(l.ok ? "completed" : l.status, `${f.reason}+${l.reason}`);
-      }
-      const f = await doFollow();
-      sendResult(f.status, f.reason);
-    } finally {
-      window.__prOrderRunning = false;
+    await sleep(900);
+    if (resultSent) return;
+    if (hasUnavailableError()) {
+      sendResult("skipped", "page_unavailable");
+      return;
     }
+
+    const mode = detectMode();
+    if (mode === "like") {
+      const r = await doLike();
+      sendResult(r.status, r.reason);
+      return;
+    }
+    if (mode === "follow_and_like") {
+      const f = await doFollow();
+      if (!f.ok) return sendResult(f.status, f.reason);
+      const l = await doLike();
+      return sendResult(l.ok ? "completed" : l.status, `${f.reason}+${l.reason}`);
+    }
+    const f = await doFollow();
+    sendResult(f.status, f.reason);
   }
 
-  window.__prStartOrder = function (cfg) {
-    activeCfg = { ...activeCfg, ...(cfg || {}) };
-    window.__PR_ORDER_CFG__ = activeCfg;
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", () => setTimeout(run, 900), { once: true });
-    } else {
-      setTimeout(run, 900);
-    }
-  };
-
-  if (!window.__prWorkerInjected || (activeCfg.orderId && window.__prActiveOrderId !== String(activeCfg.orderId))) {
-    window.__prWorkerInjected = true;
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", () => setTimeout(run, 1200), { once: true });
-    } else {
-      setTimeout(run, 1200);
-    }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => setTimeout(run, 1200), { once: true });
+  } else {
+    setTimeout(run, 1200);
   }
 })();
