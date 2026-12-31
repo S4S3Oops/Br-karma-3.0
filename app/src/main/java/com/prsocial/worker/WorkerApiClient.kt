@@ -28,19 +28,28 @@ class WorkerApiClient(private val config: WorkerConfig) {
         "POST /getOrders -> $raw"
     }
 
-    fun fetchNextOrder(): Result<WorkerOrder?> = runCatching {
+    fun fetchOrders(count: Int = 20): Result<List<WorkerOrder>> = runCatching {
+        val safeCount = count.coerceIn(1, 200)
         val body = JSONObject().apply {
             put("service_id", serviceIdForMode())
-            put("count", 20)
+            put("count", safeCount)
         }.toString()
         val raw = request("POST", "/getOrders?api_token=${encToken()}", body)
         val root = JSONObject(raw)
+
+        val skippedSummary = buildSkippedSummary(root.optJSONArray("skipped"))
         if (root.has("error")) {
-            error("API error: ${root.opt("error")} (retry_after=${root.optInt("retry_after", 60)})")
+            val retryAfter = root.optLong("retry_after", 60L)
+            val errMsg = buildString {
+                append("API error: ${root.opt("error")} (retry_after=$retryAfter)")
+                if (skippedSummary.isNotBlank()) append(" skipped=$skippedSummary")
+            }
+            error(errMsg)
         }
 
-        val orders = root.optJSONArray("orders") ?: return@runCatching null
+        val orders = root.optJSONArray("orders") ?: return@runCatching emptyList()
         val fallbackAcc = config.activeIgUsername.ifBlank { "sharaf_khan_xi" }
+        val result = mutableListOf<WorkerOrder>()
 
         for (i in 0 until orders.length()) {
             val obj = orders.optJSONObject(i) ?: continue
@@ -60,14 +69,36 @@ class WorkerApiClient(private val config: WorkerConfig) {
                 else -> config.actionMode
             }
 
-            return@runCatching WorkerOrder(
-                id = oid,
-                targetUrl = url,
-                action = effectiveAction,
-                igUsername = acc
+            result.add(
+                WorkerOrder(
+                    id = oid,
+                    targetUrl = url,
+                    action = effectiveAction,
+                    igUsername = acc
+                )
             )
         }
-        null
+
+        if (result.isEmpty() && skippedSummary.isNotBlank()) {
+            error("account_limit skipped=$skippedSummary")
+        }
+        result
+    }
+
+    fun fetchNextOrder(): Result<WorkerOrder?> = fetchOrders(1).map { it.firstOrNull() }
+
+    private fun buildSkippedSummary(skipped: JSONArray?): String {
+        if (skipped == null || skipped.length() == 0) return ""
+        val parts = mutableListOf<String>()
+        for (i in 0 until skipped.length()) {
+            val item = skipped.optJSONObject(i) ?: continue
+            val acc = item.optString("account").trim()
+            val retry = item.optLong("retry_after", 0L)
+            if (acc.isNotBlank() && retry > 0L) {
+                parts.add("account=$acc:retry_after=$retry")
+            }
+        }
+        return parts.joinToString(",")
     }
 
     fun completeOrder(payload: OrderCompletionPayload): Result<String> = runCatching {
