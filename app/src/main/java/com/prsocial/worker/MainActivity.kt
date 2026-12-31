@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.text.TextUtils
 import android.util.Rational
 import android.view.View
@@ -43,6 +44,8 @@ class MainActivity : AppCompatActivity() {
     private companion object {
         const val BATCH_TARGET_SIZE = 3
         const val ORDER_TIMEOUT_MS = 42000L
+        const val DEFAULT_WAIT_SEC = 25L
+        const val MAX_POLL_COOLDOWN_MS = 600_000L
     }
 
     private val executor = Executors.newSingleThreadExecutor()
@@ -53,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     private val logHistory = StringBuilder()
     private val orderQueue = ArrayDeque<WorkerOrder>()
     private val queuedOrSeenIds = LinkedHashSet<String>()
+    private val accountCooldownUntilMs = mutableMapOf<String, Long>()
 
     private var logDialog: AlertDialog? = null
     private var logDialogText: EditText? = null
@@ -66,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var apiKeyBox: EditText
     private lateinit var savedApiSpinner: Spinner
     private lateinit var igUsernameBox: EditText
+    private lateinit var waitTimerBox: EditText
     private lateinit var igAccountSpinner: Spinner
     private lateinit var fetchModeSpinner: Spinner
     private lateinit var actionSpinner: Spinner
@@ -78,8 +83,10 @@ class MainActivity : AppCompatActivity() {
     private var isFetchingBatch = false
     private var isControlsExpanded = true
     private var pollCooldownUntilMs = 0L
+    private var nextOrderReadyAtMs = 0L
     private var activeOrder: WorkerOrder? = null
     private var timeoutRunnable: Runnable? = null
+    private var delayedOrderRunnable: Runnable? = null
 
     private val pollLoop = object : Runnable {
         override fun run() {
@@ -92,9 +99,8 @@ class MainActivity : AppCompatActivity() {
                 fillOrderQueue(targetQueueSize - orderQueue.size, fetchMode)
             }
 
-            if (!isBusy && orderQueue.isNotEmpty()) {
-                val nextOrder = orderQueue.removeFirst()
-                runOrder(nextOrder)
+            if (!isBusy && now >= nextOrderReadyAtMs) {
+                dispatchNextReadyOrder()
             }
 
             handler.postDelayed(this, 6000L)
@@ -106,14 +112,18 @@ class MainActivity : AppCompatActivity() {
         fun onOrderCompleted(rawJson: String) {
             handler.post {
                 timeoutRunnable?.let { handler.removeCallbacks(it) }
-                val json = JSONObject(rawJson)
-                val order = activeOrder
+                val json = try {
+                    JSONObject(rawJson)
+                } catch (_: Exception) {
+                    JSONObject()
+                }
+                val order = activeOrder ?: return@post
                 val payload = OrderCompletionPayload(
-                    orderId = json.optString("order_id", order?.id ?: ""),
-                    igUsername = json.optString("ig_username", order?.igUsername ?: ""),
-                    action = json.optString("action", order?.action?.apiValue ?: "auto"),
-                    targetUrl = json.optString("target_url", order?.targetUrl ?: ""),
-                    finalUrl = json.optString("final_url", webView.url ?: ""),
+                    orderId = json.optString("order_id", order.id),
+                    igUsername = json.optString("ig_username", order.igUsername),
+                    action = json.optString("action", order.action.apiValue),
+                    targetUrl = json.optString("target_url", order.targetUrl),
+                    finalUrl = json.optString("final_url", webView.url ?: order.targetUrl),
                     status = json.optString("status", "failed"),
                     reason = json.optString("reason", "unknown"),
                     completedAt = json.optLong("completed_at", System.currentTimeMillis())
@@ -238,15 +248,25 @@ class MainActivity : AppCompatActivity() {
                 setMargins(0, 4, 4, 4)
             }
         }
+        val savedWaitSec = prefs.getLong("wait_timer_sec", DEFAULT_WAIT_SEC).coerceIn(0L, 600L)
+        waitTimerBox = EditText(this).also {
+            styleInput(it, "Wait (s)")
+            it.inputType = InputType.TYPE_CLASS_NUMBER
+            it.setText(savedWaitSec.toString())
+            it.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.48f).apply {
+                setMargins(0, 4, 4, 4)
+            }
+        }
         val addIgBtn = Button(this).also {
-            styleButton(it, "ADD IG", "#334155", 0.45f)
+            styleButton(it, "ADD IG", "#334155", 0.36f)
             it.setOnClickListener { addIgUsername() }
         }
         val delIgBtn = Button(this).also {
-            styleButton(it, "DEL IG", "#7F1D1D", 0.45f)
+            styleButton(it, "DEL IG", "#7F1D1D", 0.36f)
             it.setOnClickListener { deleteSelectedIgUsername() }
         }
         igRow.addView(igUsernameBox)
+        igRow.addView(waitTimerBox)
         igRow.addView(addIgBtn)
         igRow.addView(delIgBtn)
         detailFormPanel.addView(igRow)
@@ -366,7 +386,112 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
         reloadSavedApis(selectSaved = true)
         updatePipParams()
-        log("INIT: Ready. SINGLE/BATCH + ADD/DEL IG enabled.")
+        log("INIT: Ready. Wait timer + cooldown rotation + batch fetch enabled.")
+    }
+
+    private fun readWaitTimerSec(): Long {
+        val raw = waitTimerBox.text?.toString()?.trim().orEmpty()
+        val parsed = raw.toLongOrNull() ?: prefs.getLong("wait_timer_sec", DEFAULT_WAIT_SEC)
+        val clamped = parsed.coerceIn(0L, 600L)
+        prefs.edit().putLong("wait_timer_sec", clamped).apply()
+        return clamped
+    }
+
+    private fun normalizeIg(u: String): String = u.trim().removePrefix("@").lowercase()
+
+    private fun isAccountCoolingDown(username: String): Boolean {
+        val key = normalizeIg(username)
+        if (key.isBlank()) return false
+        val until = accountCooldownUntilMs[key] ?: return false
+        return System.currentTimeMillis() < until
+    }
+
+    private fun setAccountCooldown(username: String, retryAfterSec: Long) {
+        val key = normalizeIg(username)
+        if (key.isBlank()) return
+        val safeSec = retryAfterSec.coerceIn(15L, 86400L)
+        accountCooldownUntilMs[key] = System.currentTimeMillis() + (safeSec * 1000L)
+    }
+
+    private fun rotateToNextAvailableIgAccount() {
+        val count = igAccountSpinner.adapter?.count ?: 0
+        if (count <= 1) return
+        val current = igAccountSpinner.selectedItemPosition
+        for (offset in 1..count) {
+            val nextIdx = (current + offset) % count
+            val candidate = igAccountSpinner.getItemAtPosition(nextIdx)?.toString().orEmpty()
+            if (!isAccountCoolingDown(candidate)) {
+                igAccountSpinner.setSelection(nextIdx, false)
+                prefs.edit().putInt("ig_idx", nextIdx).apply()
+                log("ROTATE: IG -> @$candidate")
+                return
+            }
+        }
+    }
+
+    private fun parseSkippedCooldowns(rawMessage: String) {
+        val matches = Regex("""account=([A-Za-z0-9._-]+):retry_after=([0-9]+)""").findAll(rawMessage)
+        var foundAny = false
+        for (m in matches) {
+            val acc = m.groupValues[1]
+            val sec = m.groupValues[2].toLongOrNull() ?: continue
+            setAccountCooldown(acc, sec)
+            log("COOLDOWN: @$acc paused for ${sec}s")
+            foundAny = true
+        }
+        if (foundAny) {
+            rotateToNextAvailableIgAccount()
+        }
+    }
+
+    private fun dispatchNextReadyOrder() {
+        if (!isRunning || isBusy || orderQueue.isEmpty()) return
+        val deferred = mutableListOf<WorkerOrder>()
+        var chosen: WorkerOrder? = null
+
+        while (orderQueue.isNotEmpty()) {
+            val candidate = orderQueue.removeFirst()
+            if (candidate.igUsername.isNotBlank() && isAccountCoolingDown(candidate.igUsername)) {
+                deferred.add(candidate)
+            } else {
+                chosen = candidate
+                break
+            }
+        }
+
+        for (item in deferred) {
+            orderQueue.addLast(item)
+        }
+
+        if (chosen != null) {
+            runOrder(chosen)
+        } else {
+            rotateToNextAvailableIgAccount()
+        }
+    }
+
+    private fun scheduleNextOrderAfterDelay() {
+        delayedOrderRunnable?.let { handler.removeCallbacks(it) }
+        val waitSec = readWaitTimerSec()
+        if (waitSec <= 0L) {
+            nextOrderReadyAtMs = 0L
+            if (isRunning && !isBusy && orderQueue.isNotEmpty()) {
+                dispatchNextReadyOrder()
+            }
+            return
+        }
+
+        nextOrderReadyAtMs = System.currentTimeMillis() + (waitSec * 1000L)
+        log("WAIT: Next order in ${waitSec}s")
+
+        val runnable = Runnable {
+            delayedOrderRunnable = null
+            if (isRunning && !isBusy && orderQueue.isNotEmpty()) {
+                dispatchNextReadyOrder()
+            }
+        }
+        delayedOrderRunnable = runnable
+        handler.postDelayed(runnable, waitSec * 1000L)
     }
 
     private fun currentFetchMode(): OrderFetchMode {
@@ -594,11 +719,13 @@ class MainActivity : AppCompatActivity() {
             log("ERR: Enter API URL & Key first")
             return
         }
+        val waitSec = readWaitTimerSec()
         val fetchMode = currentFetchMode()
         isRunning = true
         pollCooldownUntilMs = 0L
+        nextOrderReadyAtMs = 0L
         updatePipParams()
-        log("STARTED | fetch=${fetchMode.name} | mode=${cfg.actionMode.name} | ig=${cfg.activeIgUsername}")
+        log("STARTED | fetch=${fetchMode.name} | mode=${cfg.actionMode.name} | wait=${waitSec}s | ig=${cfg.activeIgUsername}")
         handler.removeCallbacks(pollLoop)
         handler.post(pollLoop)
     }
@@ -608,6 +735,9 @@ class MainActivity : AppCompatActivity() {
         isFetchingBatch = false
         handler.removeCallbacks(pollLoop)
         timeoutRunnable?.let { handler.removeCallbacks(it) }
+        delayedOrderRunnable?.let { handler.removeCallbacks(it) }
+        delayedOrderRunnable = null
+        nextOrderReadyAtMs = 0L
         orderQueue.clear()
         queuedOrSeenIds.clear()
         activeOrder = null
@@ -622,53 +752,51 @@ class MainActivity : AppCompatActivity() {
         executor.execute {
             flushPendingReports(cfg)
             val client = WorkerApiClient(cfg)
-            val fetched = mutableListOf<WorkerOrder>()
-            var floodWaitMs: Long? = null
-            var errorMsg: String? = null
-
-            for (i in 0 until needed) {
-                if (!isRunning) break
-                val res = client.fetchNextOrder()
-                res.onSuccess { order ->
-                    if (order != null) fetched.add(order)
-                }.onFailure { err ->
-                    val msg = err.message.orEmpty()
-                    errorMsg = msg
-                    val retrySec = Regex("retry_after=([0-9]+)").find(msg)?.groupValues?.getOrNull(1)?.toLongOrNull()
-                    if (msg.contains("flood", ignoreCase = true) || retrySec != null) {
-                        floodWaitMs = ((retrySec ?: 30L) + 2L) * 1000L
-                    }
-                }
-                if (floodWaitMs != null) break
-            }
+            val count = if (fetchMode == OrderFetchMode.BATCH) needed.coerceIn(1, 20) else 1
+            val res = client.fetchOrders(count)
 
             handler.post {
                 isFetchingBatch = false
                 if (!isRunning) return@post
 
                 var added = 0
-                for (order in fetched) {
-                    if (order.id.isBlank() || queuedOrSeenIds.add(order.id)) {
-                        orderQueue.addLast(order)
-                        added++
+                var errorMsg = ""
+                var floodWaitMs: Long? = null
+
+                res.onSuccess { orders ->
+                    for (order in orders) {
+                        if (order.id.isBlank() || queuedOrSeenIds.add(order.id)) {
+                            orderQueue.addLast(order)
+                            added++
+                        }
+                    }
+                }.onFailure { err ->
+                    errorMsg = err.message.orEmpty()
+                    val retrySec = Regex("retry_after=([0-9]+)").find(errorMsg)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                    if (errorMsg.contains("flood", ignoreCase = true) || retrySec != null) {
+                        floodWaitMs = ((retrySec ?: 30L) + 2L) * 1000L
                     }
                 }
+
                 if (added > 0) {
                     log("${fetchMode.name} QUEUE: +$added (total=${orderQueue.size})")
+                }
+                if (errorMsg.contains("skipped", ignoreCase = true) || errorMsg.contains("account_limit", ignoreCase = true)) {
+                    parseSkippedCooldowns(errorMsg)
                 }
 
                 val waitMs = floodWaitMs
                 if (waitMs != null) {
-                    pollCooldownUntilMs = System.currentTimeMillis() + waitMs
-                    log("POLL ERR: ${errorMsg.orEmpty()}")
-                    log("FLOOD: Pausing /getOrders for ${waitMs / 1000L}s")
-                } else if (errorMsg != null && added == 0) {
-                    log("POLL ERR: ${errorMsg.orEmpty()}")
+                    val cappedWaitMs = waitMs.coerceAtMost(MAX_POLL_COOLDOWN_MS)
+                    pollCooldownUntilMs = System.currentTimeMillis() + cappedWaitMs
+                    log("POLL ERR: $errorMsg")
+                    log("FLOOD: Pausing /getOrders for ${cappedWaitMs / 1000L}s")
+                } else if (errorMsg.isNotBlank() && added == 0) {
+                    log("POLL ERR: $errorMsg")
                 }
 
-                if (!isBusy && orderQueue.isNotEmpty()) {
-                    val nextOrder = orderQueue.removeFirst()
-                    runOrder(nextOrder)
+                if (!isBusy && System.currentTimeMillis() >= nextOrderReadyAtMs && orderQueue.isNotEmpty()) {
+                    dispatchNextReadyOrder()
                 }
             }
         }
@@ -677,6 +805,7 @@ class MainActivity : AppCompatActivity() {
     private fun runOrder(order: WorkerOrder) {
         isBusy = true
         activeOrder = order
+        timeoutRunnable?.let { handler.removeCallbacks(it) }
         log("ORDER [${order.id}] (${order.action.apiValue}) -> ${order.targetUrl}")
         webView.loadUrl(order.targetUrl)
 
@@ -727,6 +856,7 @@ class MainActivity : AppCompatActivity() {
             JSONObject().apply {
                 put("order_id", payload.orderId)
                 put("account", payload.igUsername.ifBlank { readConfig().activeIgUsername })
+                put("action", payload.action)
             }
         )
         prefs.edit().putString("pending_reports", arr.toString()).apply()
@@ -743,7 +873,7 @@ class MainActivity : AppCompatActivity() {
             val payload = OrderCompletionPayload(
                 orderId = item.optString("order_id"),
                 igUsername = item.optString("account"),
-                action = "follow",
+                action = item.optString("action", "follow"),
                 targetUrl = "",
                 finalUrl = "",
                 status = "completed",
@@ -770,9 +900,8 @@ class MainActivity : AppCompatActivity() {
                 activeOrder = null
                 isBusy = false
                 CookieManager.getInstance().flush()
-                if (isRunning && orderQueue.isNotEmpty()) {
-                    val nextOrder = orderQueue.removeFirst()
-                    runOrder(nextOrder)
+                if (isRunning) {
+                    scheduleNextOrderAfterDelay()
                 }
             }
         }
