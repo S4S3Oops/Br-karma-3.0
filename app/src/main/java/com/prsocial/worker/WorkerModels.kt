@@ -1,6 +1,7 @@
 package com.prsocial.worker
 
 enum class OrderAction(val apiValue: String) {
+    AUTO("auto"),
     FOLLOW("follow"),
     LIKE("like"),
     FOLLOW_AND_LIKE("follow_and_like");
@@ -8,8 +9,9 @@ enum class OrderAction(val apiValue: String) {
     companion object {
         fun fromApi(raw: String?): OrderAction = when (raw?.trim()?.lowercase()) {
             "like" -> LIKE
+            "follow" -> FOLLOW
             "follow_and_like", "both" -> FOLLOW_AND_LIKE
-            else -> FOLLOW
+            else -> AUTO
         }
     }
 }
