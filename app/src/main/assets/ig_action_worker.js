@@ -7,7 +7,7 @@
     orderId: "",
     igUsername: "",
     targetUrl: "",
-    action: "auto", // "auto" | "follow" | "like" | "follow_and_like"
+    action: "auto",
     upperMaxY: 640,
     waitMs: 24000,
     confirmMs: 10000
@@ -75,6 +75,12 @@
     try { HTMLElement.prototype.click.call(t); } catch (_) { t.click(); }
   }
 
+  function matchesAny(str, list) {
+    const s = (str || "").trim().toLowerCase();
+    if (!s) return false;
+    return list.some((w) => s === w || s.startsWith(w + " ") || s.includes(w));
+  }
+
   function hasUnavailableError() {
     const txt = ((document.body && (document.body.innerText || document.body.textContent)) || "").toLowerCase();
     return (
@@ -85,27 +91,6 @@
       txt.includes("cette page n'est pas disponible") ||
       txt.includes("هذه الصفحة غير متوفرة")
     );
-  }
-
-  function hasLoginWall() {
-    const txt = ((document.body && (document.body.innerText || document.body.textContent)) || "").toLowerCase();
-    if (/\/accounts\/login/i.test(location.href)) return true;
-    return txt.includes("log in") && txt.includes("sign up") && !findFollowBtn();
-  }
-
-  function detectMode() {
-    const m = (cfg.action || "auto").toLowerCase();
-    if (m === "follow" || m === "like" || m === "follow_and_like") return m;
-    if (/instagram\.com\/(p|reel|reels|tv)\//i.test(location.href) || /\/(p|reel|reels|tv)\//i.test(cfg.targetUrl || "")) {
-      return "like";
-    }
-    return "follow";
-  }
-
-  function matchesAny(str, list) {
-    const s = (str || "").trim().toLowerCase();
-    if (!s) return false;
-    return list.some((w) => s === w || s.startsWith(w + " ") || s.includes(w));
   }
 
   function findFollowBtn() {
@@ -139,22 +124,35 @@
     });
   }
 
+  function hasLoginWall() {
+    const txt = ((document.body && (document.body.innerText || document.body.textContent)) || "").toLowerCase();
+    if (/\/accounts\/login/i.test(location.href)) return true;
+    return txt.includes("log in") && txt.includes("sign up") && !findFollowBtn();
+  }
+
+  function detectMode() {
+    const m = (cfg.action || "auto").toLowerCase();
+    if (m === "follow" || m === "like" || m === "follow_and_like") return m;
+    if (/instagram\.com\/(p|reel|reels|tv)\//i.test(location.href) || /\/(p|reel|reels|tv)\//i.test(cfg.targetUrl || "")) {
+      return "like";
+    }
+    return "follow";
+  }
+
   function findLikeBtn() {
-    // 1) Direct aria-label / textContent check (supports region/locale changes)
     const candidates = Array.from(document.querySelectorAll("svg[aria-label], [role='button'], button"));
     for (const el of candidates) {
       const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
       const txt = (el.textContent || "").trim().toLowerCase();
-      if (matchesAny(aria, UNLIKE_WORDS) || (txt === "unlike" || matchesAny(txt, UNLIKE_WORDS))) {
+      if (matchesAny(aria, UNLIKE_WORDS) || txt === "unlike" || matchesAny(txt, UNLIKE_WORDS)) {
         return { alreadyLiked: true, el: null };
       }
-      if (matchesAny(aria, LIKE_WORDS) || (txt === "like" || matchesAny(txt, LIKE_WORDS))) {
+      if (matchesAny(aria, LIKE_WORDS) || txt === "like" || matchesAny(txt, LIKE_WORDS)) {
         const btn = el.closest("button,[role='button']") || el;
         if (isVisible(btn)) return { alreadyLiked: false, el: btn };
       }
     }
 
-    // 2) Geometry/icon fallback for unlabeled heart buttons (matching captured rect ~36-52px)
     const svgs = Array.from(document.querySelectorAll("svg"));
     for (const svg of svgs) {
       const btn = svg.closest("button,[role='button']") || svg;
@@ -217,7 +215,6 @@
   }
 
   async function run() {
-    // Wait briefly for error/content render
     await sleep(900);
     if (hasUnavailableError()) {
       sendResult("skipped", "page_unavailable");
